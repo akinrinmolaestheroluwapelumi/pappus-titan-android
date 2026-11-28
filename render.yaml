@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: pappus-titan-android
+    runtime: docker
+    plan: starter
+    healthCheckPath: /healthz
+    envVars:
+      - key: OTCHARTS_API_KEY
+        sync: false
+      - key: PAPPUS_ACCESS_PASSWORD
+        sync: false
+      - key: PAPPUS_SCAN_INTERVAL_SECONDS
+        value: "300"
