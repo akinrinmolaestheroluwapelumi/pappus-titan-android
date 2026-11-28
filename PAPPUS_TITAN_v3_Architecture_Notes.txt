@@ -1,0 +1,46 @@
+PAPPUS TITAN — ARCHITECTURE NOTES
+================================
+
+WHY THIS IS A CORE REBUILD
+--------------------------
+The prior design was heavily dependent on a single trend/regime gate. This prototype has
+three separate setup families so that trending markets and orderly ranges are evaluated
+with different logic. A setup family is eligible only when its own conditions occur.
+
+ENGINE 1 — TREND PULLBACK
+- EMA 8/21/50/200 alignment and slope.
+- DMI direction and ADX strength.
+- Touch/recovery around EMA 21.
+- Candle-body and RSI confluence.
+
+ENGINE 2 — BREAKOUT
+- Close beyond the previous range high/low (reference excludes the signal candle).
+- DMI/ADX, EMA structure, candle body and RSI confluence.
+- Breakout condition is evaluated after the candle closes.
+
+ENGINE 3 — RANGE EDGE REVERSAL
+- Low ADX and compressed recent range.
+- Prior range edge touch.
+- Rejection wick, candle close location and RSI turn.
+- Does not treat every RANGE classification as an automatic veto.
+
+SHARED SAFEGUARDS
+- Previous-candle-only setup inputs.
+- Entry gap guard at the open of the next candle.
+- ATR expansion block for exceptional volatility spikes.
+- Minimum score selected by manual market profile.
+
+NEXT LAYERS (NOT INCLUDED IN THIS QCS BUILD)
+- External multi-pair scanner using a licensed, timestamped data source.
+- Broker-specific OTC quote capture and separate per-asset calibration.
+- Historical event-level store and walk-forward test runner.
+- Binary expiry comparison by setup, payout and asset.
+- CFD position/risk module with order-state tracking, stops, targets and execution costs.
+- ML experiment only after a sufficiently large, clean and labelled dataset exists; baseline
+  models must beat simple rule-based benchmarks on untouched data after costs.
+
+PLATFORM BOUNDARIES
+- QCS calculates the instrument attached to the active chart using available chart series.
+- This indicator is not a background scanner, account connector or trade executor.
+- It cannot access unprovided broker order-book, payout, tournament or fill data.
+- A companion research system is required for cross-pair ranking and robust validation.
