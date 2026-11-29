@@ -456,4 +456,179 @@ def demo_results() -> list[dict[str, Any]]:
     # Simulated cards exist only to preview the interface; never presented as live observations.
     samples = [
         ("FOREX", "EURUSD", "CALL", 78, "Trend pullback", "UPTREND"),
-   
+        ("FOREX", "GBPUSD", "WAIT", 64, "Trend continuation", "TRANSITION / RANGE"),
+        ("FOREX", "USDJPY", "NO TRADE", 46, "Mixed conditions", "TRANSITION / RANGE"),
+        ("IQ OTC", "EURUSD", "PUT", 74, "Confirmed breakdown", "DOWNTREND"),
+        ("IQ OTC", "GBPUSD", "NO TRADE", 51, "Mixed conditions", "TRANSITION / RANGE"),
+        ("IQ OTC", "USDJPY", "WAIT", 61, "Trend pullback", "UPTREND"),
+    ]
+    output = []
+    for market, pair, signal, score, strategy, regime in samples:
+        output.append({
+            "market": market, "pair": pair, "symbol": pair + ("-OTC" if market == "IQ OTC" else ""),
+            "name": pair, "direction": signal, "signal": signal,
+            "status": "SIMULATED PREVIEW — NOT LIVE", "score": score,
+            "bull_score": score if signal == "CALL" else 48,
+            "bear_score": score if signal == "PUT" else 45,
+            "strategy": strategy, "regime": regime, "rsi": 56.2,
+            "atr_pct": 0.046, "close": None, "ema21": None, "ema50": None,
+            "ema200": None, "macd_hist": None, "entry_reference": None,
+            "binary_expiry": "Not available in demo mode", "expiry_bars": None,
+            "payout": None, "break_even_win_rate": None, "cfd_stop": None,
+            "cfd_target_2r": None, "reasons": ["Preview card only", "No live prices used"],
+            "candle_time": None, "data_age_seconds": None, "bars_used": 0,
+            "source": "SIMULATED — no live prices used",
+        })
+    return output
+
+
+@app.middleware("http")
+async def optional_basic_auth(request, call_next):
+    if ACCESS_PASSWORD and request.url.path != "/healthz":
+        auth = request.headers.get("authorization", "")
+        ok = False
+        if auth.lower().startswith("basic "):
+            try:
+                decoded = base64.b64decode(auth.split(" ", 1)[1]).decode("utf-8")
+                _, password = decoded.split(":", 1)
+                ok = secrets.compare_digest(password, ACCESS_PASSWORD)
+            except Exception:
+                ok = False
+        if not ok:
+            return JSONResponse(
+                status_code=401, content={"detail": "Authentication required"},
+                headers={"WWW-Authenticate": 'Basic realm="PAPPUS TITAN", charset="UTF-8"'},
+            )
+    return await call_next(request)
+
+
+@app.get("/healthz", include_in_schema=False)
+async def healthz():
+    return {"ok": True}
+
+
+@app.get("/", include_in_schema=False)
+async def root():
+    return FileResponse(STATIC / "index.html")
+
+
+@app.get("/manifest.webmanifest", include_in_schema=False)
+async def manifest():
+    return FileResponse(STATIC / "manifest.webmanifest", media_type="application/manifest+json")
+
+
+@app.get("/sw.js", include_in_schema=False)
+async def service_worker():
+    return FileResponse(STATIC / "sw.js", media_type="application/javascript")
+
+
+def current_mode() -> str:
+    if not API_KEY:
+        return "DEMO PREVIEW"
+    if cache.get("last_scan_success_count", 0) > 0:
+        return "LIVE DATA VERIFIED"
+    if cache.get("last_scan_attempted"):
+        return "DATA UNAVAILABLE"
+    return "KEY CONFIGURED · FEED NOT VERIFIED"
+
+
+@app.get("/api/health")
+async def health():
+    return {
+        "app": "PAPPUS TITAN Android Command Center",
+        "version": app.version,
+        "mode": current_mode(),
+        "provider": "OTCharts read-only market data" if API_KEY else "Not connected",
+        "api_key_configured": bool(API_KEY),
+        "successful_instruments_last_scan": int(cache.get("last_scan_success_count", 0)),
+        "source_status": cache["source_status"],
+        "scan_interval_seconds": SCAN_INTERVAL,
+        "timeframe": "5 minutes",
+        "last_scan_utc": datetime.fromtimestamp(cache["last_scan"], timezone.utc).isoformat(timespec="seconds") if cache["last_scan"] else None,
+        "last_scan_age_seconds": int(time.time() - cache["last_scan"]) if cache["last_scan"] else None,
+        "watchlist": {"forex": FOREX_WATCHLIST, "iq_otc": IQ_WATCHLIST},
+        "errors": cache["errors"][:8],
+        "security_note": "The provider key stays on the server. Never enter an IQ Option password or session token.",
+    }
+
+
+@app.get("/api/scan")
+async def scan(force: bool = False):
+    if not API_KEY:
+        return {"mode": "DEMO PREVIEW", "demo": True, "results": demo_results(), "errors": [], "last_scan_utc": None}
+    async with scan_lock:
+        if not force and cache["last_scan"] and time.time() - cache["last_scan"] < SCAN_INTERVAL:
+            return {
+                "mode": current_mode(), "demo": False, "results": cache["results"],
+                "errors": cache["errors"],
+                "last_scan_utc": datetime.fromtimestamp(cache["last_scan"], timezone.utc).isoformat(timespec="seconds"),
+            }
+        results = await scan_live()
+        return {
+            "mode": current_mode(), "demo": False, "results": results,
+            "errors": cache["errors"],
+            "last_scan_utc": datetime.fromtimestamp(cache["last_scan"], timezone.utc).isoformat(timespec="seconds"),
+        }
+
+
+@app.get("/api/history")
+async def history(limit: int = 100):
+    limit = max(1, min(limit, 300))
+    with db() as con:
+        rows = con.execute("SELECT * FROM trades ORDER BY created_at DESC LIMIT ?", (limit,)).fetchall()
+    return {"trades": [dict(row) for row in rows]}
+
+
+@app.post("/api/history")
+async def add_trade(record: TradeRecord):
+    trade_id = str(uuid.uuid4())
+    with db() as con:
+        con.execute(
+            """INSERT INTO trades
+            (id, created_at, market, symbol, direction, score, entry_price, expiry_bars, notes)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (trade_id, now_iso(), record.market, record.symbol, record.direction,
+             record.score, record.entry_price, record.expiry_bars, record.notes),
+        )
+    return {"ok": True, "id": trade_id}
+
+
+@app.patch("/api/history/{trade_id}")
+async def update_trade(trade_id: str, update: OutcomeUpdate):
+    with db() as con:
+        cur = con.execute(
+            """UPDATE trades SET outcome=?, settled_price=?,
+            notes=CASE WHEN ?='' THEN notes WHEN notes='' THEN ? ELSE notes || ' | ' || ? END
+            WHERE id=?""",
+            (update.outcome, update.settled_price, update.notes,
+             update.notes, update.notes, trade_id),
+        )
+        if cur.rowcount == 0:
+            raise HTTPException(status_code=404, detail="Trade record not found")
+    return {"ok": True}
+
+
+@app.get("/api/stats")
+async def stats():
+    with db() as con:
+        rows = con.execute(
+            "SELECT outcome, COUNT(*) AS n FROM trades WHERE outcome IS NOT NULL GROUP BY outcome"
+        ).fetchall()
+        total = con.execute("SELECT COUNT(*) AS n FROM trades").fetchone()
+    counts = {row["outcome"]: row["n"] for row in rows}
+    wins, losses = counts.get("WIN", 0), counts.get("LOSS", 0)
+    decided = wins + losses
+    return {
+        "logged_trades": total["n"], "wins": wins, "losses": losses,
+        "ties": counts.get("TIE", 0), "void": counts.get("VOID", 0),
+        "win_rate": round(100 * wins / decided, 1) if decided else None,
+        "notice": "Statistics use only outcomes manually recorded. Unsettled trades are excluded.",
+    }
+
+
+@app.exception_handler(Exception)
+async def generic_exception_handler(request, exc):
+    return JSONResponse(
+        status_code=500,
+        content={"detail": "Internal server error", "type": exc.__class__.__name__},
+    )
