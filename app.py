@@ -27,7 +27,7 @@ API_BASE = os.getenv("OTCHARTS_BASE_URL", "https://otcharts.com").rstrip("/")
 API_KEY = os.getenv("OTCHARTS_API_KEY", "").strip()
 TWELVE_DATA_API_KEY = os.getenv("TWELVE_DATA_API_KEY", "").strip()
 ACCESS_PASSWORD = os.getenv("PAPPUS_ACCESS_PASSWORD", "").strip()
-SCAN_INTERVAL = max(300, int(os.getenv("PAPPUS_SCAN_INTERVAL_SECONDS", "300")))
+SCAN_INTERVAL = max(900, int(os.getenv("PAPPUS_SCAN_INTERVAL_SECONDS", "900")))
 TIMEFRAME_SECONDS = 300
 CANDLE_LIMIT = 260
 
@@ -412,44 +412,131 @@ def analyse(raw: list[dict[str, Any]], instrument: dict[str, Any], market: str, 
 
 async def scan_live() -> list[dict[str, Any]]:
     cache["last_scan_attempted"] = True
-    await load_catalogues()
     results: list[dict[str, Any]] = []
-    errors: list[str] = list(cache.get("errors", []))
-    jobs = []
-    for venue, pairs, market in (("iq", IQ_WATCHLIST, "IQ OTC"), ("forex", FOREX_WATCHLIST, "FOREX")):
-        for pair in pairs:
-            instrument = find_instrument(cache["catalogues"].get(venue, []), pair, venue)
-            if instrument is None:
-                if cache["catalogues"].get(venue):
-                    errors.append(f"{market} {pair}: not found in provider catalogue")
-                continue
-            if instrument.get("open") is False:
-                errors.append(f"{market} {pair}: instrument closed")
-                continue
-            jobs.append((venue, pair, market, instrument))
+    errors: list[str] = []
 
-    semaphore = asyncio.Semaphore(3)
-    async def scan_one(job):
-        venue, pair, market, instrument = job
+    cache["source_status"] = {
+        "iq": "unavailable · Verified IQ Option OTC feed not connected; OTC disabled",
+        "forex": "checking Twelve Data Forex feed"
+    }
+
+    if not TWELVE_DATA_API_KEY:
+        cache["source_status"]["forex"] = "unavailable · TWELVE_DATA_API_KEY is missing"
+        cache["results"] = []
+        cache["last_scan_success_count"] = 0
+        cache["last_scan"] = time.time()
+        cache["errors"] = ["Add TWELVE_DATA_API_KEY in Render environment variables."]
+        return []
+
+    semaphore = asyncio.Semaphore(2)
+
+    async def scan_one(pair: str):
         async with semaphore:
             try:
-                payload = await provider_get("/v1/candles", {
-                    "venue": venue, "symbol": instrument["symbol"],
-                    "tf": TIMEFRAME_SECONDS, "limit": CANDLE_LIMIT,
-                })
-                return analyse(payload.get("candles", []), instrument, market, pair, payload.get("gaps"))
+                if http_client is None:
+                    raise RuntimeError("HTTP client is not ready.")
+
+                symbol = pair[:3] + "/" + pair[3:]
+
+                response = await http_client.get(
+                    "https://api.twelvedata.com/time_series",
+                    params={
+                        "symbol": symbol,
+                        "interval": "5min",
+                        "outputsize": CANDLE_LIMIT,
+                        "timezone": "UTC",
+                        "apikey": TWELVE_DATA_API_KEY,
+                    },
+                )
+
+                if response.status_code >= 400:
+                    raise RuntimeError(
+                        f"Twelve Data HTTP {response.status_code}"
+                    )
+
+                payload = response.json()
+
+                if payload.get("status") == "error" or "code" in payload:
+                    raise RuntimeError(
+                        str(payload.get("message", "Provider returned an error"))
+                    )
+
+                values = payload.get("values")
+
+                if not isinstance(values, list):
+                    raise RuntimeError("No candle values returned.")
+
+                candles = []
+
+                for item in values:
+                    try:
+                        candle_time = datetime.strptime(
+                            item["datetime"],
+                            "%Y-%m-%d %H:%M:%S"
+                        ).replace(tzinfo=timezone.utc).timestamp()
+
+                        candles.append({
+                            "time": int(candle_time),
+                            "open": float(item["open"]),
+                            "high": float(item["high"]),
+                            "low": float(item["low"]),
+                            "close": float(item["close"]),
+                        })
+                    except (KeyError, TypeError, ValueError):
+                        continue
+
+                candles.sort(key=lambda x: x["time"])
+
+                instrument = {
+                    "symbol": symbol,
+                    "name": pair,
+                    "open": True,
+                    "payout": None,
+                }
+
+                result = analyse(
+                    candles,
+                    instrument,
+                    "FOREX",
+                    pair,
+                    None
+                )
+
+                result["source"] = "Twelve Data FX candles"
+                return result
+
             except Exception as exc:
-                errors.append(f"{market} {pair}: {exc}")
+                errors.append(f"FOREX {pair}: {exc}")
                 return None
 
-    if jobs:
-        scanned = await asyncio.gather(*(scan_one(job) for job in jobs))
-        results = [x for x in scanned if x is not None]
-    results.sort(key=lambda x: (0 if x["signal"] in ("CALL", "PUT") else 1, -x["score"], x["market"], x["pair"]))
+    scanned = await asyncio.gather(
+        *(scan_one(pair) for pair in FOREX_WATCHLIST)
+    )
+
+    results = [item for item in scanned if item is not None]
+
+    results.sort(
+        key=lambda x: (
+            0 if x["signal"] in ("CALL", "PUT") else 1,
+            -x["score"],
+            x["pair"]
+        )
+    )
+
     cache["results"] = results
     cache["last_scan_success_count"] = len(results)
     cache["last_scan"] = time.time()
     cache["errors"] = errors[:30]
+
+    if results:
+        cache["source_status"]["forex"] = (
+            f"connected · {len(results)} Forex pairs analysed using Twelve Data"
+        )
+    else:
+        cache["source_status"]["forex"] = (
+            "unavailable · No valid Forex analysis produced"
+        )
+
     return results
 
 
@@ -524,14 +611,16 @@ async def service_worker():
 
 
 def current_mode() -> str:
-    if not API_KEY:
-        return "DEMO PREVIEW"
+    if not TWELVE_DATA_API_KEY:
+        return "FREE FOREX KEY REQUIRED"
+
     if cache.get("last_scan_success_count", 0) > 0:
-        return "LIVE DATA VERIFIED"
+        return "LIVE FOREX DATA VERIFIED"
+
     if cache.get("last_scan_attempted"):
         return "DATA UNAVAILABLE"
-    return "KEY CONFIGURED · FEED NOT VERIFIED"
 
+    return "FOREX KEY CONFIGURED · NOT VERIFIED"
 
 @app.get("/api/health")
 async def health():
@@ -539,38 +628,72 @@ async def health():
         "app": "PAPPUS TITAN Android Command Center",
         "version": app.version,
         "mode": current_mode(),
-        "provider": "OTCharts read-only market data" if API_KEY else "Not connected",
-        "api_key_configured": bool(API_KEY),
-        "successful_instruments_last_scan": int(cache.get("last_scan_success_count", 0)),
+        "provider": "Twelve Data Forex",
+        "api_key_configured": bool(TWELVE_DATA_API_KEY),
+        "otcharts_key_configured": bool(API_KEY),
+        "successful_instruments_last_scan": int(
+            cache.get("last_scan_success_count", 0)
+        ),
         "source_status": cache["source_status"],
         "scan_interval_seconds": SCAN_INTERVAL,
         "timeframe": "5 minutes",
-        "last_scan_utc": datetime.fromtimestamp(cache["last_scan"], timezone.utc).isoformat(timespec="seconds") if cache["last_scan"] else None,
-        "last_scan_age_seconds": int(time.time() - cache["last_scan"]) if cache["last_scan"] else None,
-        "watchlist": {"forex": FOREX_WATCHLIST, "iq_otc": IQ_WATCHLIST},
+        "last_scan_utc": (
+            datetime.fromtimestamp(
+                cache["last_scan"], timezone.utc
+            ).isoformat(timespec="seconds")
+            if cache["last_scan"] else None
+        ),
+        "last_scan_age_seconds": (
+            int(time.time() - cache["last_scan"])
+            if cache["last_scan"] else None
+        ),
+        "watchlist": {
+            "forex": FOREX_WATCHLIST,
+            "iq_otc": []
+        },
         "errors": cache["errors"][:8],
-        "security_note": "The provider key stays on the server. Never enter an IQ Option password or session token.",
+        "security_note": "API keys remain on the server. Never enter broker passwords or session tokens."
     }
 
 
 @app.get("/api/scan")
 async def scan(force: bool = False):
-    if not API_KEY:
-        return {"mode": "DEMO PREVIEW", "demo": True, "results": demo_results(), "errors": [], "last_scan_utc": None}
-    async with scan_lock:
-        if not force and cache["last_scan"] and time.time() - cache["last_scan"] < SCAN_INTERVAL:
-            return {
-                "mode": current_mode(), "demo": False, "results": cache["results"],
-                "errors": cache["errors"],
-                "last_scan_utc": datetime.fromtimestamp(cache["last_scan"], timezone.utc).isoformat(timespec="seconds"),
-            }
-        results = await scan_live()
+    if not TWELVE_DATA_API_KEY:
         return {
-            "mode": current_mode(), "demo": False, "results": results,
-            "errors": cache["errors"],
-            "last_scan_utc": datetime.fromtimestamp(cache["last_scan"], timezone.utc).isoformat(timespec="seconds"),
+            "mode": current_mode(),
+            "demo": False,
+            "results": [],
+            "errors": ["Twelve Data API key is not configured."],
+            "last_scan_utc": None
         }
 
+    async with scan_lock:
+        if (
+            not force
+            and cache["last_scan"]
+            and time.time() - cache["last_scan"] < SCAN_INTERVAL
+        ):
+            return {
+                "mode": current_mode(),
+                "demo": False,
+                "results": cache["results"],
+                "errors": cache["errors"],
+                "last_scan_utc": datetime.fromtimestamp(
+                    cache["last_scan"], timezone.utc
+                ).isoformat(timespec="seconds")
+            }
+
+        results = await scan_live()
+
+        return {
+            "mode": current_mode(),
+            "demo": False,
+            "results": results,
+            "errors": cache["errors"],
+            "last_scan_utc": datetime.fromtimestamp(
+                cache["last_scan"], timezone.utc
+            ).isoformat(timespec="seconds")
+        }
 
 @app.get("/api/history")
 async def history(limit: int = 100):
