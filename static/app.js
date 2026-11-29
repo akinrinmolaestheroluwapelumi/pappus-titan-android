@@ -90,18 +90,38 @@ function renderSignals() {
 async function loadHealth() {
   try {
     const h = await fetch('/api/health').then(r => r.json());
-    const live = h.mode === 'LIVE DATA CONFIGURED';
-    $('modeBadge').textContent = live ? 'LIVE DATA CONFIGURED' : 'DEMO PREVIEW';
-    $('modeBadge').className = `mode-badge ${live?'live':'demo'}`;
-    $('dataModeText').textContent = live ? 'LIVE PROVIDER' : 'SIMULATED';
-    $('lastUpdated').textContent = h.last_scan_utc ? timeLabel(h.last_scan_utc) : '—';
-    $('iqStatus').textContent = h.source_status?.iq || (live ? 'Awaiting catalogue check' : 'API key required');
-    $('forexStatus').textContent = h.source_status?.forex || (live ? 'Awaiting catalogue check' : 'API key required');
-    $('iqDot').className = `status-dot ${String(h.source_status?.iq||'').startsWith('connected')?'good':''}`;
-    $('forexDot').className = `status-dot ${String(h.source_status?.forex||'').startsWith('connected')?'good':''}`;
+
+    const live = h.mode === 'LIVE FOREX DATA VERIFIED';
+
+    $('modeBadge').textContent = h.mode || 'STATUS UNKNOWN';
+    $('modeBadge').className = `mode-badge ${live ? 'live' : 'demo'}`;
+
+    $('dataModeText').textContent = live
+      ? 'VERIFIED FOREX FEED'
+      : 'NOT VERIFIED';
+
+    $('lastUpdated').textContent = h.last_scan_utc
+      ? timeLabel(h.last_scan_utc)
+      : '—';
+
+    $('iqStatus').textContent =
+      h.source_status?.iq || 'OTC feed unavailable';
+
+    $('forexStatus').textContent =
+      h.source_status?.forex || 'Forex feed not verified';
+
+    $('iqDot').className = 'status-dot';
+
+    $('forexDot').className =
+      `status-dot ${String(h.source_status?.forex || '').startsWith('connected') ? 'good' : ''}`;
+
     $('errorList').textContent = (h.errors || []).join(' · ');
+
   } catch (e) {
-    $('iqStatus').textContent = 'Server unavailable'; $('forexStatus').textContent = 'Server unavailable';
+    $('modeBadge').textContent = 'SERVER UNAVAILABLE';
+    $('dataModeText').textContent = 'NOT VERIFIED';
+    $('iqStatus').textContent = 'Server unavailable';
+    $('forexStatus').textContent = 'Server unavailable';
     $('errorList').textContent = 'Cannot reach PAPPUS backend.';
   }
 }
@@ -125,9 +145,9 @@ async function loadScan(force=false) {
     knownSignals = currentSignals;
     isFirstLoad = false;
     allResults = next;
-    $('scanMessage').textContent = data.demo
-      ? 'SIMULATED PREVIEW: these cards demonstrate the interface only. No live prices are connected and no trade should be based on these examples.'
-      : `${next.length} instruments analysed from closed 5-minute candles. The scanner refreshes no more often than every ${Math.round(300/60)} minutes to respect data-plan limits.`;
+    $('scanMessage').textContent = next.length
+  ? `${next.length} Forex pair(s) analysed from completed 5-minute candles. IQ Option OTC is disabled until a verified broker-specific feed is available.`
+  : 'No verified live Forex candles are available. No signals are being generated. Check the Twelve Data key and feed status above.';
     $('lastUpdated').textContent = timeLabel(data.last_scan_utc);
     renderSignals();
     if (data.errors?.length) $('errorList').textContent = data.errors.slice(0,8).join(' · ');
