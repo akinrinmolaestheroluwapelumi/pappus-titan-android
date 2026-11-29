@@ -25,6 +25,7 @@ STATIC = ROOT / "static"
 DB_PATH = Path(os.getenv("PAPPUS_DB_PATH", str(ROOT / "pappus.db")))
 API_BASE = os.getenv("OTCHARTS_BASE_URL", "https://otcharts.com").rstrip("/")
 API_KEY = os.getenv("OTCHARTS_API_KEY", "").strip()
+TWELVE_DATA_API_KEY = os.getenv("TWELVE_DATA_API_KEY", "").strip()
 ACCESS_PASSWORD = os.getenv("PAPPUS_ACCESS_PASSWORD", "").strip()
 SCAN_INTERVAL = max(300, int(os.getenv("PAPPUS_SCAN_INTERVAL_SECONDS", "300")))
 TIMEFRAME_SECONDS = 300
